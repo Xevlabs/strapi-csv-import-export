@@ -2,6 +2,7 @@ import { isArraySafe, toArray } from '../../../libs/arrays.js';
 import { ObjectBuilder, isObjectSafe } from '../../../libs/objects.js';
 import { CustomSlugs } from '../../config/constants.js';
 import { getModelAttributes, getModel } from '../../utils/models.js';
+import { isImportAuthorized } from '../../utils/authorization.js';
 import { findOrImportFile } from './utils/file.js';
 import { parseInputData } from './parsers.js';
 
@@ -198,6 +199,9 @@ const updateOrCreateRelation = async (user, rel, relData) => {
       if (typeof relDatum === 'number') {
         entryIds.push(relDatum);
       } else if (isObjectSafe(relDatum)) {
+        if (!isImportAuthorized(rel.target)) {
+          throw new Error(`Import into relation target ${rel.target} is not authorized.`);
+        }
         const entry = await updateOrCreate(user, rel.target, relDatum);
         if (entry?.id) {
           entryIds.push(entry.id);

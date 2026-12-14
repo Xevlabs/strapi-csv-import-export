@@ -1,6 +1,7 @@
 import Joi from 'joi';
 import { InputFormats } from '../../../services/import/parsers.js';
 import { getService } from '../../../utils/utils.js';
+import { isImportAuthorized } from '../../../utils/authorization.js';
 import { checkParams, handleAsyncError } from '../utils.js';
 
 const bodySchema = Joi.object({
@@ -16,6 +17,10 @@ const importData = async (ctx) => {
   const { user } = ctx.state;
 
   const { slug, data: dataRaw, format, idField } = checkParams(bodySchema, ctx.request.body);
+
+  if (!isImportAuthorized(slug)) {
+    return ctx.forbidden();
+  }
 
   const fileContent = await getService('import').parseInputData(format, dataRaw, { slug });
 

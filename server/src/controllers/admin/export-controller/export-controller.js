@@ -2,7 +2,7 @@ import { CustomSlugs } from '../../../config/constants.js';
 import { getService } from '../../../utils/utils.js';
 import { getAllSlugs } from '../../../utils/models.js';
 import { handleAsyncError } from '../../content-api/utils.js';
-import pluginId from "../../../utils/pluginId";
+import { isExportAuthorized } from '../../../utils/authorization.js';
 
 const exportData = async (ctx) => {
   if (!(await hasPermissions(ctx))) {
@@ -23,10 +23,12 @@ const hasPermissions = async (ctx) => {
   const { userAbility } = ctx.state;
 
   const slugs = slug === CustomSlugs.WHOLE_DB ? getAllSlugs() : [slug];
-  const config = await strapi.config.get(`plugin::${pluginId}`)
   const allowedSlugs = slugs.filter((slug) => {
+    if (!isExportAuthorized(slug)) {
+      return false;
+    }
     const permissionChecker = strapi.plugin('content-manager').service('permission-checker').create({ userAbility, model: slug });
-    return permissionChecker.can.read() && config.authorizedExports.includes(slug);
+    return permissionChecker.can.read();
   });
   return !!allowedSlugs.length;
 };

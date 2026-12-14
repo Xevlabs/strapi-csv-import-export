@@ -1,7 +1,6 @@
 import { CustomSlugs } from '../../../config/constants.js';
 import { getAllSlugs } from '../../../utils/models.js';
 import { getService } from '../../../utils/utils.js';
-import { isImportAuthorized } from '../../../utils/authorization.js';
 
 export default ({ strapi }) => importData;
 
@@ -13,7 +12,6 @@ async function importData(ctx) {
   const { user } = ctx.state;
   const { data } = ctx.request.body;
   const {slug, data:dataRaw, format, idField} = data
-  const fileContent = await getService('import').parseInputData(format, dataRaw, { slug });
 
   const res = await getService('import').importData(dataRaw, {
       slug,
@@ -43,9 +41,6 @@ async function hasPermissions(ctx) {
 }
 
 function hasPermissionForSlug(userAbility, slug) {
-  if (!isImportAuthorized(slug)) {
-    return false;
-  }
   const permissionChecker = strapi.plugin('content-manager').service('permission-checker').create({ userAbility, model: slug });
   return permissionChecker.can.create() && permissionChecker.can.update();
 }

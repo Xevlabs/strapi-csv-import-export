@@ -32,9 +32,13 @@ To do so, you need to add into the `config/plugin.ts`
 #### Security
 - `authorizedExports` / `authorizedImports` are enforced on both the admin routes and the content-API routes (`/api/strapi-csv-import-export/content/...`).
 - `admin::` and `strapi::` slugs are always refused, even if they are listed in the config.
-- Importing a nested relation object (e.g. a CSV column `author.email`) requires the related collection to be listed in `authorizedImports`. Relations given as ids are not affected.
+- On the content-API routes, the caller's role (or API token) also needs the collection's own permissions: `find` to export, `create` and `update` to import (`update` only for a single type, `upload` for `media`).
+- Importing a nested relation object (e.g. a CSV column `author.email`) only creates / updates the related entry if the related collection is listed in `authorizedImports`. Otherwise the existing entry is linked by its `id` (`author.id`), and the row is refused if no id is given. Relations given as ids are not affected.
+- Media urls are only downloaded if `media` is listed in `authorizedImports`. Otherwise only files already in the media library are linked.
+- Exports only include the `id` of relations to collections that are not listed in `authorizedExports`. Polymorphic relations are not exported.
+- Export filters / sort on private fields, or on relations to collections that are not listed in `authorizedExports`, are ignored.
 
-> **⚠️ Warning :** Versions `<= 0.0.6` do not enforce these rules on the content-API routes and allow privilege escalation. Upgrade to `0.0.8` or later.
+> **⚠️ Warning :** Versions `< 0.0.8` do not enforce these rules on the content-API routes and allow privilege escalation. Upgrade to `0.0.8` or later.
 ---
 
 ### Upgrades from the original repo

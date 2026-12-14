@@ -1,8 +1,10 @@
+import { errors, traverse } from '@strapi/utils';
 import { isEmpty, merge } from 'lodash/fp';
 import qs from 'qs';
 
 import { ObjectBuilder } from '../../../libs/objects.js';
 import { CustomSlugToSlug } from '../../config/constants.js';
+import { isExportAuthorized } from '../../utils/authorization.js';
 import { convertToCsv } from './converters.js';
 
 const dataFormats = {
@@ -27,12 +29,16 @@ const dataConverterConfigs = {
  * @returns {Promise<string>}
  */
 const exportData = async ({ slug, search, applySearch, exportFormat, relationsAsId, deepness = 5 }) => {
+  if (!isExportAuthorized(slug)) {
+    throw new errors.ForbiddenError(`Export of ${slug} is not authorized.`);
+  }
+
   const slugToProcess = CustomSlugToSlug[slug] || slug;
   const queryBuilder = new ObjectBuilder();
-  
+
   queryBuilder.extend(getPopulateFromSchema(slugToProcess, deepness));
   if (applySearch) {
-    queryBuilder.extend(buildFilterQuery(search));
+    queryBuilder.extend(await buildFilterQuery(slugToProcess, search));
   }
   const query = queryBuilder.get();
 
@@ -47,19 +53,35 @@ const exportData = async ({ slug, search, applySearch, exportFormat, relationsAs
   return data;
 };
 
-const buildFilterQuery = (search) => {
+const buildFilterQuery = async (slug, search) => {
   let { filters, sort: sortRaw } = qs.parse(search);
 
-  const [attr, value] = sortRaw?.split(':') || [];
+  const [attr, value] = typeof sortRaw === 'string' ? sortRaw.split(':') : [];
   let sort = {};
   if (attr && value) {
     sort[attr] = value.toLowerCase();
   }
 
+  // `search` is user input: drop private/password fields and anything reaching into a collection that is not exportable.
+  const schema = strapi.getModel(slug);
+  const traverseOptions = { schema, getModel: (uid) => strapi.getModel(uid) };
+  if (filters) {
+    filters = await strapi.contentAPI.sanitize.filters(filters, schema);
+    filters = await traverse.traverseQueryFilters(removeUnauthorizedRelations, traverseOptions, filters);
+  }
+  sort = await strapi.contentAPI.sanitize.sort(sort, schema);
+  sort = await traverse.traverseQuerySort(removeUnauthorizedRelations, traverseOptions, sort);
+
   return {
     filters,
     sort,
   };
+};
+
+const removeUnauthorizedRelations = ({ key, attribute }, { remove }) => {
+  if (attribute?.type === 'relation' && !isExportAuthorized(attribute.target)) {
+    remove(key);
+  }
 };
 
 /**
@@ -90,12 +112,12 @@ const getConverter = (dataFormat) => {
 };
 
 const getPopulateFromSchema = (slug, deepness = 5) => {
-  if (deepness <= 1) {
-    return true;
-  }
-
   if (slug === 'admin::user') {
     return undefined;
+  }
+
+  if (deepness <= 1) {
+    return true;
   }
 
   const populate = {};
@@ -114,7 +136,7 @@ const getPopulateFromSchema = (slug, deepness = 5) => {
       }, {});
       populate[attributeName] = isEmpty(dynamicPopulate) ? true : dynamicPopulate;
     } else if (attribute.type === 'relation') {
-      const relationPopulate = getPopulateFromSchema(attribute.target, deepness - 1);
+      const relationPopulate = getRelationPopulate(attribute, deepness);
       if (relationPopulate) {
         populate[attributeName] = relationPopulate;
       }
@@ -124,6 +146,20 @@ const getPopulateFromSchema = (slug, deepness = 5) => {
   }
 
   return isEmpty(populate) ? true : { populate };
+};
+
+const getRelationPopulate = (attribute, deepness) => {
+  // Polymorphic relations can point to any collection: never populate them.
+  if (!attribute.target) {
+    return undefined;
+  }
+
+  if (attribute.target !== 'admin::user' && !isExportAuthorized(attribute.target)) {
+    // Target not exportable: only expose the id, so that the relation can still be linked on import.
+    return { fields: ['id'] };
+  }
+
+  return getPopulateFromSchema(attribute.target, deepness - 1);
 };
 
 const getModelPopulationAttributes = (model) => {

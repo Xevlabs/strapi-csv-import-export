@@ -8,7 +8,7 @@ import path from 'path';
 import fetch from 'node-fetch';
 import { isObjectSafe } from '../../../../libs/objects.js';
 
-async function findOrImportFile(fileEntry, user, { allowedFileTypes }) {
+async function findOrImportFile(fileEntry, user, { allowedFileTypes, allowImport = false }) {
   let obj = {};
   if (typeof fileEntry === 'string') {
     obj.url = fileEntry;
@@ -28,7 +28,7 @@ async function findOrImportFile(fileEntry, user, { allowedFileTypes }) {
     }
   }
 
-  let file = await findFile(obj, user, allowedFileTypes);
+  let file = await findFile(obj, user, allowedFileTypes, allowImport);
 
   if (file && !isExtensionAllowed(file.ext.substring(1), allowedFileTypes)) {
     file = null;
@@ -37,7 +37,7 @@ async function findOrImportFile(fileEntry, user, { allowedFileTypes }) {
   return file;
 }
 
-const findFile = async ({ hash, name, url, alternativeText, caption }, user, allowedFileTypes) => {
+const findFile = async ({ hash, name, url, alternativeText, caption }, user, allowedFileTypes, allowImport = false) => {
   let file = null;
 
   if (!file && hash) {
@@ -56,7 +56,7 @@ const findFile = async ({ hash, name, url, alternativeText, caption }, user, all
     if (checkResult.isValid) {
       file = await findFile({ hash: checkResult.fileData.hash, name: checkResult.fileData.fileName }, user, allowedFileTypes);
 
-      if (!file) {
+      if (!file && allowImport) {
         file = await importFile({ url: checkResult.fileData.rawUrl, name: name, alternativeText: alternativeText, caption: caption }, user);
       }
     }

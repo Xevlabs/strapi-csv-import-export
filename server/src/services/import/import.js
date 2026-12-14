@@ -1,3 +1,4 @@
+import { errors } from '@strapi/utils';
 import { isArraySafe, toArray } from '../../../libs/arrays.js';
 import { ObjectBuilder, isObjectSafe } from '../../../libs/objects.js';
 import { CustomSlugs } from '../../config/constants.js';
@@ -27,6 +28,10 @@ import { parseInputData } from './parsers.js';
  * @returns {Promise<ImportDataRes>}
  */
 const importData = async (dataRaw, { slug, format, user, idField }) => {
+  if (!isImportAuthorized(slug)) {
+    throw new errors.ForbiddenError(`Import into ${slug} is not authorized.`);
+  }
+
   let data = await parseInputData(format, dataRaw, { slug });
   data = toArray(data);
   let res;
@@ -44,7 +49,7 @@ const importMedia = async (fileData, { user }) => {
   for (let fileDatum of fileData) {
     let res;
     try {
-      await findOrImportFile(fileDatum, user, { allowedFileTypes: ['any'] });
+      await findOrImportFile(fileDatum, user, { allowedFileTypes: ['any'], allowImport: true });
       res = { success: true };
     } catch (err) {
       strapi.log.error(err);
@@ -65,6 +70,8 @@ const importOtherSlug = async (data, { slug, user, idField }) => {
   for (let datum of data) {
     let res;
     try {
+      // Validate the whole row first, so that a refused row does not leave partial writes.
+      assertNestedImportAuthorized(slug, datum);
       await updateOrCreate(user, slug, datum, idField);
       res = { success: true };
     } catch (err) {
@@ -79,6 +86,42 @@ const importOtherSlug = async (data, { slug, user, idField }) => {
   return {
     failures,
   };
+};
+
+/**
+ * Check that the nested data of an entry only targets what the import is allowed to write.
+ * @param {string} slug - Slug of the model.
+ * @param {Object} data - Data to update/create entries from.
+ */
+const assertNestedImportAuthorized = (slug, data) => {
+  const relationAttributes = getModelAttributes(slug, { filterType: ['component', 'dynamiczone', 'relation'] });
+  for (const attribute of relationAttributes) {
+    const relData = data[attribute.name];
+    if (relData == null || ['createdBy', 'updatedBy'].includes(attribute.name)) {
+      continue;
+    }
+
+    for (const relDatum of toArray(relData)) {
+      if (attribute.type === 'dynamiczone') {
+        if (!isDynamicZoneComponentAllowed(attribute, relDatum)) {
+          throw new Error(`Component ${relDatum?.__component} is not allowed in dynamic zone ${attribute.name}.`);
+        }
+        assertNestedImportAuthorized(relDatum.__component, relDatum);
+      } else if (!isObjectSafe(relDatum)) {
+        continue;
+      } else if (attribute.type === 'component') {
+        assertNestedImportAuthorized(attribute.component, relDatum);
+      } else if (isImportAuthorized(attribute.target)) {
+        assertNestedImportAuthorized(attribute.target, relDatum);
+      } else if (relDatum.id == null) {
+        throw new Error(`Import into relation target ${attribute.target} is not authorized, and no id was given to link an existing entry.`);
+      }
+    }
+  }
+};
+
+const isDynamicZoneComponentAllowed = (attribute, componentDatum) => {
+  return isObjectSafe(componentDatum) && attribute.components.includes(componentDatum.__component);
 };
 
 /**
@@ -159,7 +202,11 @@ const updateOrCreateRelation = async (user, rel, relData) => {
     return user.id;
   } else if (rel.type === 'dynamiczone') {
     const components = [];
-    for (const componentDatum of relData || []) {
+    for (const componentDatum of toArray(relData)) {
+      // `__component` comes from the imported data: never use it as a slug unless the dynamic zone declares it.
+      if (!isDynamicZoneComponentAllowed(rel, componentDatum)) {
+        throw new Error(`Component ${componentDatum?.__component} is not allowed in dynamic zone ${rel.name}.`);
+      }
       let component = await updateOrCreate(user, componentDatum.__component, componentDatum);
       component = { ...component, __component: componentDatum.__component };
       components.push(component);
@@ -185,7 +232,11 @@ const updateOrCreateRelation = async (user, rel, relData) => {
     relData = rel.multiple ? relData : relData.slice(0, 1);
     const entryIds = [];
     for (const relDatum of relData) {
-      const media = await findOrImportFile(relDatum, user, { allowedFileTypes: rel.allowedTypes ?? ['any'] });
+      // Without the media import authorization, only existing files are linked: no url is fetched.
+      const media = await findOrImportFile(relDatum, user, {
+        allowedFileTypes: rel.allowedTypes ?? ['any'],
+        allowImport: isImportAuthorized(CustomSlugs.MEDIA),
+      });
       if (media?.id) {
         entryIds.push(media.id);
       }
@@ -200,7 +251,11 @@ const updateOrCreateRelation = async (user, rel, relData) => {
         entryIds.push(relDatum);
       } else if (isObjectSafe(relDatum)) {
         if (!isImportAuthorized(rel.target)) {
-          throw new Error(`Import into relation target ${rel.target} is not authorized.`);
+          // Target not importable: only link the existing entry.
+          if (relDatum.id != null) {
+            entryIds.push(relDatum.id);
+          }
+          continue;
         }
         const entry = await updateOrCreate(user, rel.target, relDatum);
         if (entry?.id) {

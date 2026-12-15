@@ -1,6 +1,6 @@
 {
   "name": "strapi-csv-import-export",
-  "version": "0.0.7-b",
+  "version": "0.0.8",
   "description": "Import export with csv for strapi 5",
   "keywords": [],
   "license": "MIT",
@@ -64,6 +64,7 @@
   },
   "peerDependencies": {
     "@strapi/strapi": "^5.0.4",
+    "@strapi/utils": "^5.0.4",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-router-dom": "^6.26.2",

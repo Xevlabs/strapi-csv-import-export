@@ -15,7 +15,7 @@ const bodySchema = Joi.object({
 
 const exportData = async (ctx) => {
   let { slug, search, applySearch, exportFormat, relationsAsId, deepness } = checkParams(bodySchema, ctx.request.body);
-  const data = await getService('export').exportData({ slug, search, applySearch, exportFormat, relationsAsId, deepness });
+  const data = await getService('export').exportData({ slug, search, applySearch, exportFormat, relationsAsId, deepness, auth: ctx.state.auth });
   ctx.body = {
     data,
   };

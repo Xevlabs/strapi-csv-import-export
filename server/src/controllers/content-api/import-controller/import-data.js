@@ -17,14 +17,12 @@ const importData = async (ctx) => {
 
   const { slug, data: dataRaw, format, idField } = checkParams(bodySchema, ctx.request.body);
 
-  const fileContent = await getService('import').parseInputData(format, dataRaw, { slug });
-
-
   const res = await getService('import').importData(dataRaw, {
       slug,
       format,
       user,
       idField,
+      auth: ctx.state.auth,
     });
 
   ctx.body = {

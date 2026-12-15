@@ -22,7 +22,8 @@ async function parseInputData(format, dataRaw, { slug }) {
 }
 
 async function parseCsv(dataRaw, { slug }) {
-  const data = csv2json(dataRaw);
+  // json-2-csv keeps a final line break in the last value of the last row.
+  const data = csv2json(typeof dataRaw === 'string' ? dataRaw.replace(/[\r\n]+$/, '') : dataRaw);
   return data;
 }
 

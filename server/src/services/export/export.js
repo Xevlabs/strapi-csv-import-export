@@ -4,7 +4,7 @@ import qs from 'qs';
 
 import { ObjectBuilder } from '../../../libs/objects.js';
 import { CustomSlugToSlug } from '../../config/constants.js';
-import { isExportAuthorized } from '../../utils/authorization.js';
+import { createAuthorizationChecker, isExportAuthorized } from '../../utils/authorization.js';
 import { convertToCsv } from './converters.js';
 
 const dataFormats = {
@@ -26,23 +26,33 @@ const dataConverterConfigs = {
  * @param {boolean} options.applySearch
  * @param {boolean} options.relationsAsId
  * @param {number} options.deepness
+ * @param {Object} [options.auth] - Auth of a content-API caller, to restrict the export to what it can read.
  * @returns {Promise<string>}
  */
-const exportData = async ({ slug, search, applySearch, exportFormat, relationsAsId, deepness = 5 }) => {
-  if (!isExportAuthorized(slug)) {
+const exportData = async ({ slug, search, applySearch, exportFormat, relationsAsId, deepness = 5, auth }) => {
+  const canExport = await createAuthorizationChecker('export', auth);
+  if (!canExport(slug)) {
     throw new errors.ForbiddenError(`Export of ${slug} is not authorized.`);
   }
 
   const slugToProcess = CustomSlugToSlug[slug] || slug;
   const queryBuilder = new ObjectBuilder();
 
-  queryBuilder.extend(getPopulateFromSchema(slugToProcess, deepness));
+  queryBuilder.extend(getPopulateFromSchema(slugToProcess, deepness, canExport));
   if (applySearch) {
-    queryBuilder.extend(await buildFilterQuery(slugToProcess, search));
+    queryBuilder.extend(await buildFilterQuery(slugToProcess, search, canExport));
+  }
+  if (auth) {
+    // The document service defaults to drafts, which the content API never returns.
+    queryBuilder.extend({ status: 'published' });
   }
   const query = queryBuilder.get();
 
-  const entries = await strapi.documents(slugToProcess).findMany(query);
+  let entries = await strapi.documents(slugToProcess).findMany(query);
+  if (auth) {
+    // Strip private attributes. `auth` is not passed on: it would also remove the id-only relations.
+    entries = await strapi.contentAPI.sanitize.output(entries, strapi.getModel(slugToProcess));
+  }
 
   const data = convertData(entries, {
     slug: slugToProcess,
@@ -53,7 +63,7 @@ const exportData = async ({ slug, search, applySearch, exportFormat, relationsAs
   return data;
 };
 
-const buildFilterQuery = async (slug, search) => {
+const buildFilterQuery = async (slug, search, canExport) => {
   let { filters, sort: sortRaw } = qs.parse(search);
 
   const [attr, value] = typeof sortRaw === 'string' ? sortRaw.split(':') : [];
@@ -62,26 +72,26 @@ const buildFilterQuery = async (slug, search) => {
     sort[attr] = value.toLowerCase();
   }
 
-  // `search` is user input: drop private/password fields and anything reaching into a collection that is not exportable.
+  // `search` is user input: refuse private/password fields and anything reaching into a collection that is not exportable.
+  // Refused rather than dropped, so that an export never silently returns more than the filtered list.
   const schema = strapi.getModel(slug);
   const traverseOptions = { schema, getModel: (uid) => strapi.getModel(uid) };
+  const throwOnUnauthorizedRelation = ({ key, attribute }) => {
+    if (attribute?.type === 'relation' && !canExport(attribute.target)) {
+      throw new errors.ValidationError(`Filtering or sorting on ${key} is not allowed: ${attribute.target} is not exportable.`);
+    }
+  };
   if (filters) {
-    filters = await strapi.contentAPI.sanitize.filters(filters, schema);
-    filters = await traverse.traverseQueryFilters(removeUnauthorizedRelations, traverseOptions, filters);
+    await strapi.contentAPI.validate.filters(filters, schema);
+    await traverse.traverseQueryFilters(throwOnUnauthorizedRelation, traverseOptions, filters);
   }
-  sort = await strapi.contentAPI.sanitize.sort(sort, schema);
-  sort = await traverse.traverseQuerySort(removeUnauthorizedRelations, traverseOptions, sort);
+  await strapi.contentAPI.validate.sort(sort, schema);
+  await traverse.traverseQuerySort(throwOnUnauthorizedRelation, traverseOptions, sort);
 
   return {
     filters,
     sort,
   };
-};
-
-const removeUnauthorizedRelations = ({ key, attribute }, { remove }) => {
-  if (attribute?.type === 'relation' && !isExportAuthorized(attribute.target)) {
-    remove(key);
-  }
 };
 
 /**
@@ -111,7 +121,7 @@ const getConverter = (dataFormat) => {
   return converter;
 };
 
-const getPopulateFromSchema = (slug, deepness = 5) => {
+const getPopulateFromSchema = (slug, deepness = 5, canExport = isExportAuthorized) => {
   if (slug === 'admin::user') {
     return undefined;
   }
@@ -128,15 +138,15 @@ const getPopulateFromSchema = (slug, deepness = 5) => {
     }
 
     if (attribute.type === 'component') {
-      populate[attributeName] = getPopulateFromSchema(attribute.component, deepness - 1);
+      populate[attributeName] = getPopulateFromSchema(attribute.component, deepness - 1, canExport);
     } else if (attribute.type === 'dynamiczone') {
       const dynamicPopulate = attribute.components.reduce((zonePopulate, component) => {
-        const compPopulate = getPopulateFromSchema(component, deepness - 1);
+        const compPopulate = getPopulateFromSchema(component, deepness - 1, canExport);
         return compPopulate === true ? zonePopulate : merge(zonePopulate, compPopulate);
       }, {});
       populate[attributeName] = isEmpty(dynamicPopulate) ? true : dynamicPopulate;
     } else if (attribute.type === 'relation') {
-      const relationPopulate = getRelationPopulate(attribute, deepness);
+      const relationPopulate = getRelationPopulate(attribute, deepness, canExport);
       if (relationPopulate) {
         populate[attributeName] = relationPopulate;
       }
@@ -148,18 +158,18 @@ const getPopulateFromSchema = (slug, deepness = 5) => {
   return isEmpty(populate) ? true : { populate };
 };
 
-const getRelationPopulate = (attribute, deepness) => {
+const getRelationPopulate = (attribute, deepness, canExport) => {
   // Polymorphic relations can point to any collection: never populate them.
   if (!attribute.target) {
     return undefined;
   }
 
-  if (attribute.target !== 'admin::user' && !isExportAuthorized(attribute.target)) {
+  if (attribute.target !== 'admin::user' && !canExport(attribute.target)) {
     // Target not exportable: only expose the id, so that the relation can still be linked on import.
     return { fields: ['id'] };
   }
 
-  return getPopulateFromSchema(attribute.target, deepness - 1);
+  return getPopulateFromSchema(attribute.target, deepness - 1, canExport);
 };
 
 const getModelPopulationAttributes = (model) => {

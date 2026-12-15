@@ -1,7 +1,7 @@
 import Joi from 'joi';
 import { InputFormats } from '../../../services/import/parsers.js';
 import { getService } from '../../../utils/utils.js';
-import { checkCollectionPermissions, checkParams, handleAsyncError } from '../utils.js';
+import { checkParams, handleAsyncError } from '../utils.js';
 
 const bodySchema = Joi.object({
   slug: Joi.string().required(),
@@ -17,13 +17,12 @@ const importData = async (ctx) => {
 
   const { slug, data: dataRaw, format, idField } = checkParams(bodySchema, ctx.request.body);
 
-  await checkCollectionPermissions(ctx, slug, 'import');
-
   const res = await getService('import').importData(dataRaw, {
       slug,
       format,
       user,
       idField,
+      auth: ctx.state.auth,
     });
 
   ctx.body = {

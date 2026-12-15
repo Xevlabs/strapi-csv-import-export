@@ -3,7 +3,7 @@ import { isArraySafe, toArray } from '../../../libs/arrays.js';
 import { ObjectBuilder, isObjectSafe } from '../../../libs/objects.js';
 import { CustomSlugs } from '../../config/constants.js';
 import { getModelAttributes, getModel } from '../../utils/models.js';
-import { isImportAuthorized } from '../../utils/authorization.js';
+import { createAuthorizationChecker } from '../../utils/authorization.js';
 import { findOrImportFile } from './utils/file.js';
 import { parseInputData } from './parsers.js';
 
@@ -25,10 +25,12 @@ import { parseInputData } from './parsers.js';
  * @param {("csv" | "json")} options.format - Format of the imported data.
  * @param {Object} options.user - User importing the data.
  * @param {Object} options.idField - Field used as unique identifier.
+ * @param {Object} [options.auth] - Auth of a content-API caller, to also require its own permissions on the collections.
  * @returns {Promise<ImportDataRes>}
  */
-const importData = async (dataRaw, { slug, format, user, idField }) => {
-  if (!isImportAuthorized(slug)) {
+const importData = async (dataRaw, { slug, format, user, idField, auth }) => {
+  const canImport = await createAuthorizationChecker('import', auth);
+  if (!canImport(slug)) {
     throw new errors.ForbiddenError(`Import into ${slug} is not authorized.`);
   }
 
@@ -38,7 +40,7 @@ const importData = async (dataRaw, { slug, format, user, idField }) => {
   if (slug === CustomSlugs.MEDIA) {
     res = await importMedia(data, { user });
   } else {
-    res = await importOtherSlug(data, { slug, user, idField });
+    res = await importOtherSlug(data, { slug, user, idField, canImport });
   }
 
   return res;
@@ -65,14 +67,14 @@ const importMedia = async (fileData, { user }) => {
   };
 };
 
-const importOtherSlug = async (data, { slug, user, idField }) => {
+const importOtherSlug = async (data, { slug, user, idField, canImport }) => {
   const processed = [];
   for (let datum of data) {
     let res;
     try {
       // Validate the whole row first, so that a refused row does not leave partial writes.
-      assertNestedImportAuthorized(slug, datum);
-      await updateOrCreate(user, slug, datum, idField);
+      await assertNestedImportAuthorized(slug, datum, { user, canImport });
+      await updateOrCreate(user, slug, datum, idField, canImport);
       res = { success: true };
     } catch (err) {
       strapi.log.error(err);
@@ -92,9 +94,13 @@ const importOtherSlug = async (data, { slug, user, idField }) => {
  * Check that the nested data of an entry only targets what the import is allowed to write.
  * @param {string} slug - Slug of the model.
  * @param {Object} data - Data to update/create entries from.
+ * @param {Object} options
+ * @param {Object} options.user - User importing the data.
+ * @param {Function} options.canImport - Tells whether a slug can be imported.
  */
-const assertNestedImportAuthorized = (slug, data) => {
-  const relationAttributes = getModelAttributes(slug, { filterType: ['component', 'dynamiczone', 'relation'] });
+const assertNestedImportAuthorized = async (slug, data, options) => {
+  const { user, canImport } = options;
+  const relationAttributes = getModelAttributes(slug, { filterType: ['component', 'dynamiczone', 'media', 'relation'] });
   for (const attribute of relationAttributes) {
     const relData = data[attribute.name];
     if (relData == null || ['createdBy', 'updatedBy'].includes(attribute.name)) {
@@ -106,15 +112,20 @@ const assertNestedImportAuthorized = (slug, data) => {
         if (!isDynamicZoneComponentAllowed(attribute, relDatum)) {
           throw new Error(`Component ${relDatum?.__component} is not allowed in dynamic zone ${attribute.name}.`);
         }
-        assertNestedImportAuthorized(relDatum.__component, relDatum);
+        await assertNestedImportAuthorized(relDatum.__component, relDatum, options);
+      } else if (attribute.type === 'media') {
+        if (!canImport(CustomSlugs.MEDIA)) {
+          // Throws if the file is not already in the media library.
+          await findOrImportFile(relDatum, user, { allowedFileTypes: attribute.allowedTypes ?? ['any'], allowImport: false });
+        }
       } else if (!isObjectSafe(relDatum)) {
         continue;
       } else if (attribute.type === 'component') {
-        assertNestedImportAuthorized(attribute.component, relDatum);
-      } else if (isImportAuthorized(attribute.target)) {
-        assertNestedImportAuthorized(attribute.target, relDatum);
-      } else if (relDatum.id == null) {
-        throw new Error(`Import into relation target ${attribute.target} is not authorized, and no id was given to link an existing entry.`);
+        await assertNestedImportAuthorized(attribute.component, relDatum, options);
+      } else if (canImport(attribute.target)) {
+        await assertNestedImportAuthorized(attribute.target, relDatum, options);
+      } else if (toRelationId(relDatum.id) == null) {
+        throw new Error(`Import into relation target ${attribute.target} is not authorized, and no valid id was given to link an existing entry.`);
       }
     }
   }
@@ -125,17 +136,27 @@ const isDynamicZoneComponentAllowed = (attribute, componentDatum) => {
 };
 
 /**
+ * Read the id used to link an existing entry: a positive integer, possibly given as a string.
+ * @returns {number | null}
+ */
+const toRelationId = (id) => {
+  const parsed = typeof id === 'string' && /^\d+$/.test(id) ? Number(id) : id;
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+};
+
+/**
  * Update or create entries for a given model.
  * @param {Object} user - User importing the data.
  * @param {string} slug - Slug of the model.
  * @param {Object} data - Data to update/create entries from.
  * @param {string} idField - Field used as unique identifier.
+ * @param {Function} canImport - Tells whether a slug can be imported.
  * @returns Updated/created entry.
  */
-const updateOrCreate = async (user, slug, data, idField = 'id') => {
+const updateOrCreate = async (user, slug, data, idField = 'id', canImport) => {
   const relationAttributes = getModelAttributes(slug, { filterType: ['component', 'dynamiczone', 'media', 'relation'] });
   for (let attribute of relationAttributes) {
-    data[attribute.name] = await updateOrCreateRelation(user, attribute, data[attribute.name]);
+    data[attribute.name] = await updateOrCreateRelation(user, attribute, data[attribute.name], canImport);
   }
 
   let entry;
@@ -192,8 +213,9 @@ const updateOrCreateSingleType = async (user, slug, data, idField) => {
  * @param {Object} user
  * @param {Attribute} rel
  * @param {number | Object | Array<Object>} relData
+ * @param {Function} canImport - Tells whether a slug can be imported.
  */
-const updateOrCreateRelation = async (user, rel, relData) => {
+const updateOrCreateRelation = async (user, rel, relData, canImport) => {
   if (relData == null) {
     return null;
   }
@@ -207,7 +229,7 @@ const updateOrCreateRelation = async (user, rel, relData) => {
       if (!isDynamicZoneComponentAllowed(rel, componentDatum)) {
         throw new Error(`Component ${componentDatum?.__component} is not allowed in dynamic zone ${rel.name}.`);
       }
-      let component = await updateOrCreate(user, componentDatum.__component, componentDatum);
+      let component = await updateOrCreate(user, componentDatum.__component, componentDatum, 'id', canImport);
       component = { ...component, __component: componentDatum.__component };
       components.push(component);
     }
@@ -220,7 +242,7 @@ const updateOrCreateRelation = async (user, rel, relData) => {
       if (typeof relDatum === 'number') {
         entryIds.push(relDatum);
       } else if (isObjectSafe(relDatum)) {
-        const entry = await updateOrCreate(user, rel.component, relDatum);
+        const entry = await updateOrCreate(user, rel.component, relDatum, 'id', canImport);
         if (entry?.id) {
           entryIds.push(entry.id);
         }
@@ -235,7 +257,7 @@ const updateOrCreateRelation = async (user, rel, relData) => {
       // Without the media import authorization, only existing files are linked: no url is fetched.
       const media = await findOrImportFile(relDatum, user, {
         allowedFileTypes: rel.allowedTypes ?? ['any'],
-        allowImport: isImportAuthorized(CustomSlugs.MEDIA),
+        allowImport: canImport(CustomSlugs.MEDIA),
       });
       if (media?.id) {
         entryIds.push(media.id);
@@ -250,14 +272,16 @@ const updateOrCreateRelation = async (user, rel, relData) => {
       if (typeof relDatum === 'number') {
         entryIds.push(relDatum);
       } else if (isObjectSafe(relDatum)) {
-        if (!isImportAuthorized(rel.target)) {
+        if (!canImport(rel.target)) {
           // Target not importable: only link the existing entry.
-          if (relDatum.id != null) {
-            entryIds.push(relDatum.id);
+          const relationId = toRelationId(relDatum.id);
+          if (relationId == null) {
+            throw new Error(`Import into relation target ${rel.target} is not authorized, and no valid id was given to link an existing entry.`);
           }
+          entryIds.push(relationId);
           continue;
         }
-        const entry = await updateOrCreate(user, rel.target, relDatum);
+        const entry = await updateOrCreate(user, rel.target, relDatum, 'id', canImport);
         if (entry?.id) {
           entryIds.push(entry.id);
         }

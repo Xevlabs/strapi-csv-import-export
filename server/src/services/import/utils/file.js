@@ -1,8 +1,12 @@
 import { strings } from '@strapi/utils';
+import dns from 'dns';
 import fs from 'fs';
 import fse from 'fs-extra';
+import http from 'http';
+import https from 'https';
 import last from 'lodash/last';
 import trim from 'lodash/trim';
+import net from 'net';
 import os from 'os';
 import path from 'path';
 import fetch from 'node-fetch';
@@ -56,7 +60,10 @@ const findFile = async ({ hash, name, url, alternativeText, caption }, user, all
     if (checkResult.isValid) {
       file = await findFile({ hash: checkResult.fileData.hash, name: checkResult.fileData.fileName }, user, allowedFileTypes);
 
-      if (!file && allowImport) {
+      if (!file && !allowImport) {
+        throw new Error(`File ${url} is not in the media library, and importing media is not authorized.`);
+      }
+      if (!file) {
         file = await importFile({ url: checkResult.fileData.rawUrl, name: name, alternativeText: alternativeText, caption: caption }, user);
       }
     }
@@ -103,9 +110,78 @@ const importFile = async ({ url, name, alternativeText, caption }, user) => {
   }
 };
 
+const MAX_FILE_SIZE = 100 * 1024 * 1024;
+const MAX_REDIRECTS = 5;
+
+// Private, loopback, link-local and unspecified ranges: the server must not fetch urls pointing to them.
+const blockedAddresses = new net.BlockList();
+[
+  ['0.0.0.0', 8],
+  ['10.0.0.0', 8],
+  ['100.64.0.0', 10],
+  ['127.0.0.0', 8],
+  ['169.254.0.0', 16],
+  ['172.16.0.0', 12],
+  ['192.168.0.0', 16],
+].forEach(([address, prefix]) => blockedAddresses.addSubnet(address, prefix, 'ipv4'));
+[
+  ['::', 128],
+  ['::1', 128],
+  ['fc00::', 7],
+  ['fe80::', 10],
+].forEach(([address, prefix]) => blockedAddresses.addSubnet(address, prefix, 'ipv6'));
+
+const isBlockedAddress = (address) => blockedAddresses.check(address, net.isIPv6(address) ? 'ipv6' : 'ipv4');
+
+// Checked when the connection is made, so that a hostname cannot resolve to another address after validation.
+const lookupPublicAddress = (hostname, options, callback) => {
+  dns.lookup(hostname, options, (err, address, family) => {
+    const addresses = Array.isArray(address) ? address.map((entry) => entry.address) : [address];
+    if (!err && addresses.some(isBlockedAddress)) {
+      return callback(new Error(`host ${hostname} resolves to a private address`));
+    }
+    callback(err, address, family);
+  });
+};
+
+const agents = {
+  'http:': new http.Agent({ lookup: lookupPublicAddress }),
+  'https:': new https.Agent({ lookup: lookupPublicAddress }),
+};
+
+const assertPublicHttpUrl = (url) => {
+  if (!agents[url.protocol]) {
+    throw new Error(`protocol ${url.protocol} is not allowed`);
+  }
+  // Ip addresses are not resolved, so they never reach the lookup.
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  if (net.isIP(host) && isBlockedAddress(host)) {
+    throw new Error(`host ${host} is a private address`);
+  }
+};
+
+const fetchPublicUrl = async (rawUrl) => {
+  let url = new URL(rawUrl);
+  // Redirects are followed by hand, so that each hop is checked.
+  for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
+    assertPublicHttpUrl(url);
+    const response = await fetch(url, { agent: agents[url.protocol], redirect: 'manual', size: MAX_FILE_SIZE });
+    const location = response.headers.get('location');
+    if (response.status >= 300 && response.status < 400 && location) {
+      url = new URL(location, url);
+      continue;
+    }
+    if (!response.ok) {
+      throw new Error(`unexpected response status ${response.status}`);
+    }
+    return response;
+  }
+  throw new Error('too many redirects');
+};
+
 const fetchFile = async (url) => {
   try {
-    const response = await fetch(url);
+    const response = await fetchPublicUrl(url);
     const contentType = response.headers.get('content-type')?.split(';')?.[0] || '';
     const contentLength = parseInt(response.headers.get('content-length') || '0', 10) || 0;
     const buffer = await response.buffer();
